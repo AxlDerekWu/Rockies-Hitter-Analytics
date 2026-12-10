@@ -134,6 +134,57 @@ Instead, the organization may benefit from a more consistent and data-driven app
 - Plotly
 - Reactable
 
+## Installation and Reproducibility
+
+### Requirements
+
+- R (developed and tested using R 4.3.3)
+- Quarto
+- Python (optional, for regenerating TabPFN predictions)
+
+Install the required R packages:
+
+```r
+install.packages(c(
+  "tidyverse", "tidymodels", "rvest",
+  "ranger", "glmnet", "xgboost",
+  "tidytext", "scales", "shiny",
+  "bslib", "reactable", "plotly"
+))
+```
+
+### Run the Shiny Application
+
+Clone or download this repository, set the working directory to the repository root, and run:
+
+```r
+shiny::runApp("Rockies_App")
+```
+
+The application uses precomputed datasets and fitted models. Model retraining is not required to launch the application.
+
+### Reproduce the Research Analysis
+
+Open `1993-2026 Rockies/Final_Project.qmd` in RStudio.
+
+The Quarto document contains the data preparation, feature engineering, model training, model evaluation, and comparative analyses.
+
+Execute the analysis from the directory containing the Quarto document. Full model training and hyperparameter tuning may require substantial computational time.
+
+Precomputed TabPFN predictions are included in the `TabPFN` directory. Python is required only if these predictions need to be regenerated.
+
+### Reproducibility Verification
+
+The following checks were completed using a fresh GitHub clone and clean R sessions:
+
+- Successful local launch of the Shiny application.
+- Successful reconstruction of the Rockies dataset (478 observations and 39 columns) from annual CSV files.
+- Successful reconstruction of the MLB benchmark dataset (34 observations and 3 columns).
+- Agreement between reconstructed and original processed datasets using `all.equal()`.
+- Verification of feature engineering specifications against the original saved R modeling workflows.
+
+Full model retraining and regeneration of TabPFN predictions were not independently verified during the final reproducibility check.
+
 ## Presentation
 
 - [Presentation Slides](Final%20Slides.pptx)
