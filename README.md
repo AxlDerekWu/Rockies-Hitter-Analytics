@@ -1,5 +1,7 @@
-# Rockies-Hitter-Analytics
-Understanding the Colorado Rockies' home–road performance gap and developing data-driven offensive player acquisition strategies.
+# Beyond Coors Field
+
+### Understanding the Rockies' Home–Road Performance Gap and Identifying Offensive Strategies
+
 **Author:** Ke-Shao (Derek) Wu  
 **Institution:** Southern Methodist University  
 **Course:** STAT 6341 — Final Project  
