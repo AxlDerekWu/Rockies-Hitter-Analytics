@@ -134,7 +134,7 @@ Instead, the organization may benefit from a more consistent and data-driven app
 
 ## Presentation
 
-- Presentation Slides: Coming soon
+- [Presentation Slides](Final%20Slides.pptx)
 - Recorded Presentation: Coming soon
 
 ## Author
