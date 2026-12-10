@@ -205,7 +205,6 @@ GAP_rec2=recipe(
   data=rockies_all
 ) |>
   step_mutate(
-   `1B`=H-`2B`-`3B`- HR,
     BB_rate=BB/PA,
     K_rate=SO/PA,
     HR_rate=HR/PA,
@@ -232,7 +231,6 @@ road_rec2=recipe(
   data=rockies_all
 ) |>
   step_mutate(
-    `1B`=H-`2B`-`3B`- HR,
     BB_rate=BB/PA,
     K_rate=SO/PA,
     HR_rate=HR/PA,
