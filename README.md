@@ -38,7 +38,7 @@ The central research question is:
 | Analysis | Period |
 |---|---|
 | Rockies historical analysis | 1993–2026 |
-| Cross-team dashboard comparison | 1993–2026 | (except Arizona Diamondbacks 1998-2026)
+| Cross-team dashboard comparison | 1998–2026 | 
 | Advanced batting metrics | 2002–2026 |
 | Free agent player screening | 2023–2026 |
 
