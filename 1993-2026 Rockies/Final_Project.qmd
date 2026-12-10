@@ -1,0 +1,2100 @@
+---
+title: "Final_Project"
+format: html
+editor: visual
+---
+
+## Setup
+```{R}
+library(tidyverse)
+library(tidymodels)
+library(rvest)
+library(ranger)
+library(shiny)
+library(reactable)
+library(plotly)
+
+# Set Data Directory
+data_folder=path.expand(
+  "."
+)
+app_folder=file.path(data_folder, "..", "Rockies_App")
+tab_dir=file.path(data_folder, "TabPFN")
+```
+
+## Combine 1993-2026 Rockies and MLB Data
+
+```{R}
+# Function for Reading Annual CSV Files
+read_season_data=function(file_type) {
+
+  files=list.files(
+    data_folder,
+    pattern=paste0(file_type, "\\.csv$"),
+    full.names=TRUE
+  )
+
+  map_dfr(files, function(file) {
+
+    year=as.numeric(
+      str_extract(basename(file), "\\d{4}")
+    )
+
+    read_csv(file, show_col_types=FALSE) |>
+      rename(PA=matches("^PA")) |>
+      mutate(Season=year)
+  })
+}
+
+# Combine Home and Away Data
+home_all=read_season_data("Home") |>
+  select(Name, Season, PA, BA, OBP, SLG, OPS)
+
+away_all=read_season_data("Away") |>
+  select(Name, Season, PA, BA, OBP, SLG, OPS)
+
+# Combine Overall Data
+overall_all=read_season_data("Overall") |>
+  rename(Name=Player) |>
+  select(
+    Name, Season, Age, PA, AB, H,
+    `2B`, `3B`, HR, BB, SO, HBP, SF,
+    BA, OBP, SLG, OPS, `OPS+`, rOBA, `Rbat+`
+  )
+```
+
+## Rockies Data Wrangling
+
+```{R}
+# Clean Overall Data
+overall_all=overall_all |>
+  filter(PA>=120) |>
+  filter(
+    !Name %in% c(
+      "Team Totals",
+      "Non-Pitcher Totals",
+      "Pitcher Totals"
+    )
+  ) |>
+  mutate(
+    Name = str_remove(Name, "[*#]$")
+  )
+
+# Rename Home and Away Statistics
+home_all=home_all |>
+  rename(
+    Home_PA=PA,
+    Home_BA=BA,
+    Home_OBP=OBP,
+    Home_SLG=SLG,
+    Home_OPS=OPS
+  )
+
+away_all=away_all |>
+  rename(
+    Away_PA=PA,
+    Away_BA=BA,
+    Away_OBP=OBP,
+    Away_SLG=SLG,
+    Away_OPS=OPS
+  )
+
+rockies_all=overall_all |>
+  inner_join(
+    home_all,
+    by=c("Name", "Season")
+  ) |>
+  inner_join(
+    away_all,
+    by=c("Name", "Season")
+  ) |>
+  mutate(
+    BA_GAP=Away_BA-Home_BA,
+    OBP_GAP=Away_OBP-Home_OBP,
+    SLG_GAP=Away_SLG-Home_SLG,
+    OPS_GAP=Away_OPS-Home_OPS
+  )
+```
+
+## Combine MLB data and Calculate Road Quality
+
+```{R}
+# Combine Annual MLB OPS
+mlb_files=list.files(
+  pattern="\\d{4} MLB\\.csv$",
+  full.names=TRUE
+)
+
+mlb_ops=map_dfr(mlb_files, function(file) {
+  
+  year=as.numeric(str_extract(basename(file), "\\d{4}"))
+  
+  read_csv(file, show_col_types=FALSE) |>
+    select(Split, OPS) |>
+    mutate(Season=year) |>
+    pivot_wider(
+      names_from=Split,
+      values_from=OPS,
+      names_prefix="MLB_"
+    )
+}) |>
+  rename(
+    MLB_Home_OPS=MLB_Home,
+    MLB_Away_OPS=MLB_Away
+  ) |>
+  arrange(Season)
+
+# Function for Adding MLB Baseline
+add_mlb_baseline=function(data) {
+    
+  data |>
+    left_join(mlb_ops, by="Season") |>
+    mutate(
+      Home_OPS_vs_MLB=Home_OPS-MLB_Home_OPS,
+      Away_OPS_vs_MLB=Away_OPS-MLB_Away_OPS,
+      Season_Date=as.Date(paste0(Season, "-10-27"))
+    ) |>
+    arrange(Season_Date)
+}
+
+rockies_all=add_mlb_baseline(rockies_all)
+```
+
+## Save and Load Rockies Data
+
+```{R}
+# Save Final Datasets
+write_csv(
+  rockies_all,
+  file.path(data_folder, "Rockies_1993-2026_Final.csv")
+)
+
+write_csv(
+  mlb_ops,
+  file.path(data_folder, "MLB_OPS_1993-2026_Final.csv")
+)
+
+# Load Final Datasets
+rockies_all=read_csv(
+  file.path(data_folder, "Rockies_1993-2026_Final.csv"),
+  show_col_types=FALSE
+)
+
+mlb_ops=read_csv(
+  file.path(data_folder, "MLB_OPS_1993-2026_Final.csv"),
+  show_col_types=FALSE
+)
+```
+
+## Baseline (Linear Regression) Modeling
+
+```{R}
+# Baseline Model 2 recipes for OPS_GAP, Stability!!!
+
+GAP_rec=recipe(
+  OPS_GAP ~ Age + PA + H + `2B` + `3B` + HR + BB + SO,
+  data=rockies_all
+) |>
+  step_mutate(
+    `1B`=H-`2B`-`3B`- HR
+  ) |>
+  step_rm(H)
+
+GAP_rec2=recipe(
+  OPS_GAP ~ Age + PA + AB + H + `2B` + `3B` + HR + BB + SO + SF + BA + SLG,
+  data=rockies_all
+) |>
+  step_mutate(
+   `1B`=H-`2B`-`3B`- HR,
+    BB_rate=BB/PA,
+    K_rate=SO/PA,
+    HR_rate=HR/PA,
+    XBH_rate=(`2B` + `3B` + HR)/PA,
+    ISO=SLG-BA,
+    BABIP=(H-HR)/(AB-SO-HR+SF)
+  )
+
+# Baseline Model 2 recipes for away vs MLB, Road Quality!!!
+road_rec=recipe(
+  Away_OPS_vs_MLB ~ Age + PA + H + `2B` + `3B` +
+    HR + BB + SO,
+  data=rockies_all
+) |>
+  step_mutate(
+    `1B`=H-`2B`-`3B`- HR
+  ) |>
+  step_rm(H)
+
+
+road_rec2=recipe(
+  Away_OPS_vs_MLB ~ Age + PA + AB + H + `2B` + `3B` +
+    HR + BB + SO + SF + BA + SLG,
+  data=rockies_all
+) |>
+  step_mutate(
+    `1B`=H-`2B`-`3B`- HR,
+    BB_rate=BB/PA,
+    K_rate=SO/PA,
+    HR_rate=HR/PA,
+    XBH_rate=(`2B` + `3B` + HR)/PA,
+    ISO=SLG-BA,
+    BABIP=(H-HR) / (AB-SO-HR+SF)
+  )
+
+# Resampling
+
+rockies_slides=sliding_period(
+  rockies_all,
+  index=Season_Date,
+  period="year",
+  lookback=Inf,
+  assess_stop=1,
+  complete=FALSE,
+  skip=5
+) 
+
+# Linear Regression Model 
+baseline_lm=linear_reg() |>
+  set_engine("lm")
+
+# 同時並進
+baseline_set=workflow_set(
+  preproc=list(
+    Gap_basic=GAP_rec, 
+    Road_basic=road_rec,
+    Gap_feature=GAP_rec2, 
+    Road_Feature=road_rec2
+  ),
+  models=list(
+    lm=baseline_lm
+  ),
+  cross = TRUE
+)
+
+baseline_res=baseline_set |>
+  workflow_map(
+  "fit_resamples",
+  resamples=rockies_slides,
+  metrics=metric_set(rmse, rsq),
+  control=control_resamples(save_pred = TRUE)
+)
+
+# Basic Model Result
+rank_results(
+  baseline_res,
+  rank_metric = "rmse",
+  select_best = TRUE
+)
+
+saveRDS(baseline_res, "baseline_res.rds")
+#baseline_res=readRDS("baseline_res.rds")
+```
+
+## Penalized Regression
+
+```{R}
+# Penalized Regression Model 2 recipes for OPS_GAP, Stability!!!
+GAP_rec_pen=GAP_rec |>
+  step_normalize(all_numeric_predictors())
+
+GAP_rec2_pen=GAP_rec2 |>
+  step_normalize(all_numeric_predictors())
+# Penalized Regression Model 2 recipes for away vs MLB, Road Quality!!!
+road_rec_pen=road_rec |>
+  step_normalize(all_numeric_predictors())
+
+road_rec2_pen=road_rec2 |>
+  step_normalize(all_numeric_predictors())
+
+# Set Penalized Model
+penalized_reg=linear_reg(
+  penalty=tune(),
+  mixture=tune()
+) |>
+  set_engine("glmnet")
+
+# Workset for Penalized Model
+penalized_set=workflow_set(
+  preproc=list(
+    Gap_basic=GAP_rec_pen,
+    Road_basic=road_rec_pen,
+    Gap_feature=GAP_rec2_pen,
+    Road_feature=road_rec2_pen
+  ),
+  models=list(
+    penalized=penalized_reg
+  ),
+  cross = TRUE
+)
+
+# Tuning grid 
+pen_grid=grid_regular(
+  penalty(range=c(-5, 0)),
+  mixture(range=c(0, 1)),
+  levels=c(10, 6)
+)
+
+set.seed(6341)
+penalized_res=penalized_set |>
+  workflow_map(
+  fn="tune_grid",
+  resamples=rockies_slides,
+  grid=pen_grid,
+  metrics=metric_set(rmse, rsq),
+  control=control_grid(
+    save_pred=TRUE,
+    save_workflow=TRUE,
+    verbose=TRUE)
+)
+
+# Result
+rank_results(
+  penalized_res,
+  rank_metric="rmse",
+  select_best=TRUE
+)
+
+saveRDS(
+  penalized_res,
+  file="penalized_res.rds"
+)
+#penalized_res=readRDS("penalized_res.rds")
+```
+
+## Random Forest
+
+```{R}
+# Set Random Forest Model
+rf_model=rand_forest(
+  mtry=tune(),
+  min_n=tune(),
+  trees=1000
+) |>
+  set_engine("ranger") |>
+  set_mode("regression")
+
+# Workset for Random Forest Model
+rf_set=workflow_set(
+  preproc=list(
+    Gap_basic=GAP_rec,
+    Road_basic=road_rec,
+    Gap_feature=GAP_rec2,
+    Road_feature=road_rec2
+  ),
+  models=list(
+    rf=rf_model
+  ),
+  cross = TRUE
+)
+
+set.seed(6341)
+rf_res=rf_set |>
+  workflow_map(
+  fn="tune_grid",
+  resamples=rockies_slides,
+  grid=20,
+  metrics=metric_set(rmse, rsq),
+  control=control_grid(
+    save_pred=TRUE,
+    save_workflow=TRUE,
+    verbose=TRUE)
+)
+
+# Result
+rank_results(
+  rf_res,
+  rank_metric="rmse",
+  select_best=TRUE
+)
+
+saveRDS(
+  rf_res,
+  file="rf_res.rds"
+)
+#rf_res=readRDS("rf_res.rds")
+```
+
+## XGBoost
+
+```{R}
+# Set XGBoost Model
+xgb_model=boost_tree(
+  trees=1000,
+  tree_depth=tune(),
+  min_n=tune(),
+  learn_rate=tune(),
+  loss_reduction=tune(),
+  sample_size=tune()
+) |>
+  set_engine("xgboost") |>
+  set_mode("regression")
+
+# Workset for XGBoost Model
+xgb_set=workflow_set(
+  preproc=list(
+    Gap_basic=GAP_rec,
+    Road_basic=road_rec,
+    Gap_feature=GAP_rec2,
+    Road_feature=road_rec2
+  ),
+  models=list(
+    xgb=xgb_model
+  ),
+  cross = TRUE
+)
+
+# Tune Grid
+xgb_grid=grid_latin_hypercube(
+  tree_depth(range=c(1L, 6L)),
+  min_n(range=c(2L, 20L)),
+  learn_rate(range=c(-3, -0.5)),
+  loss_reduction(range=c(-5, 1)),
+  sample_prop(range=c(0.5, 1.0)),
+  size=30
+)
+
+set.seed(6341)
+
+xgb_res=xgb_set |>
+  workflow_map(
+    fn="tune_grid",
+    resamples=rockies_slides,
+    grid=xgb_grid,
+    metrics=metric_set(rmse, rsq),
+    control=control_grid(
+      save_pred=TRUE,
+      save_workflow=TRUE,
+      verbose=TRUE
+    )
+  )
+
+# result
+rank_results(
+  xgb_res,
+  rank_metric="rmse",
+  select_best=TRUE
+)
+
+saveRDS(
+  xgb_res,
+  file="xgb_res.rds"
+)
+
+#xgb_res=readRDS("xgb_res.rds")
+```
+
+## TabPFN
+
+```{R}
+# Extract Recipes from Random Forest
+tab_recipes=list(
+  Gap_basic=extract_workflow(rf_res, "Gap_basic_rf") |>
+    extract_recipe(estimated=FALSE),
+  Road_basic=extract_workflow(rf_res, "Road_basic_rf") |>
+    extract_recipe(estimated=FALSE),
+  Gap_feature=extract_workflow(rf_res, "Gap_feature_rf") |>
+    extract_recipe(estimated=FALSE),
+  Road_feature=extract_workflow(rf_res, "Road_feature_rf") |>
+    extract_recipe(estimated=FALSE)
+)
+
+# Set Directory for TabPFN
+tab_dir=path.expand(
+  "./TabPFN"
+)
+
+dir.create(tab_dir, showWarnings=FALSE)
+
+# Export Temporal Resampling Data
+for (rec_name in names(tab_recipes)) {
+
+  folder=file.path(tab_dir, rec_name)
+  dir.create(folder, showWarnings=FALSE)
+
+  for (i in seq_along(rockies_slides$splits)) {
+
+    split=rockies_slides$splits[[i]]
+    train=analysis(split)
+    test=assessment(split)
+
+    rec_prep=prep(
+      tab_recipes[[rec_name]],
+      training=train
+    )
+
+    train_baked=bake(rec_prep, new_data=train)
+    test_baked=bake(rec_prep, new_data=test)
+
+    write_csv(
+      train_baked,
+      file.path(folder, paste0("train_", i, ".csv"))
+    )
+
+    write_csv(
+      test_baked,
+      file.path(folder, paste0("test_", i, ".csv"))
+    )
+  }
+
+  print(paste(rec_name, "Completed"))
+}
+
+# Fit and Predict TabPFN in Python
+# Run TabPFN_run.py in the Terminal
+
+# Import TabPFN Predictions
+tab_files=list.files(
+  tab_dir,
+  pattern="^pred_[0-9]+\\.csv$",
+  recursive=TRUE,
+  full.names=TRUE
+)
+
+stopifnot(length(tab_files)==112)
+
+tabpfn_pred=map_dfr(
+  tab_files,
+  ~ read_csv(.x, show_col_types=FALSE)
+)
+
+# Calculate Resampling Metrics
+tabpfn_metrics=tabpfn_pred |>
+  group_by(Recipe, Slice) |>
+  summarise(
+    RMSE=rmse_vec(truth, .pred),
+    R2=rsq_vec(truth, .pred),
+    .groups="drop"
+  )
+
+# Result
+tabpfn_res=tabpfn_metrics |>
+  group_by(Recipe) |>
+  summarise(
+    mean_RMSE=mean(RMSE, na.rm=TRUE),
+    mean_R2=mean(R2, na.rm=TRUE),
+    SE_RMSE=sd(RMSE, na.rm=TRUE)/
+      sqrt(sum(!is.na(RMSE))),
+    SE_R2=sd(R2, na.rm=TRUE)/
+      sqrt(sum(!is.na(R2))),
+    n_folds=n(),
+    .groups="drop"
+  ) |>
+  arrange(mean_RMSE)
+
+tabpfn_res
+
+# Save Results
+saveRDS(tabpfn_pred, file.path(tab_dir, "tabpfn_pred.rds"))
+saveRDS(tabpfn_metrics, file.path(tab_dir, "tabpfn_metrics.rds"))
+saveRDS(tabpfn_res, file.path(tab_dir, "tabpfn_res.rds"))
+```
+
+## Model Performance Comparison
+
+```{R}
+# Function for Extracting Model Performance
+get_model_results=function(result, model_name) {
+
+  rank_results(
+    result,
+    rank_metric="rmse",
+    select_best=TRUE
+  ) |>
+    select(wflow_id, .metric, mean) |>
+    pivot_wider(
+      names_from=.metric,
+      values_from=mean
+    ) |>
+    mutate(
+      Model=model_name,
+      Outcome=if_else(
+        str_detect(wflow_id, "^Gap"),
+        "OPS Gap", "Road Quality"
+      ),
+      Recipe=if_else(
+        str_detect(wflow_id, "basic"),
+        "Basic", "Feature"
+      )
+    ) |>
+    rename(RMSE=rmse, R2=rsq) |>
+    select(Model, Outcome, Recipe, RMSE, R2)
+}
+
+# Combine Tidymodels Results
+model_results=bind_rows(
+  get_model_results(baseline_res, "Linear Regression"),
+  get_model_results(penalized_res, "Penalized Regression"),
+  get_model_results(rf_res, "Random Forest"),
+  get_model_results(xgb_res, "XGBoost")
+)
+
+# Format TabPFN Results
+tabpfn_results=tabpfn_res |>
+  mutate(
+    Model="TabPFN",
+    Outcome=if_else(
+      str_detect(Recipe, "^Gap"),
+      "OPS Gap", "Road Quality"
+    ),
+    Recipe=if_else(
+      str_detect(Recipe, "basic"),
+      "Basic", "Feature"
+    )
+  ) |>
+  rename(
+    RMSE=mean_RMSE,
+    R2=mean_R2
+  ) |>
+  select(Model, Outcome, Recipe, RMSE, R2)
+
+# Combine All Model Results
+all_model_results=bind_rows(
+  model_results,
+  tabpfn_results
+) |>
+  arrange(Outcome, Recipe, RMSE)
+
+all_model_results
+
+# Interactive Model Performance Table
+reactable(
+  all_model_results,
+  searchable=TRUE,
+  sortable=TRUE,
+  striped=TRUE,
+  highlight=TRUE,
+  defaultPageSize=20,
+  columns=list(
+    RMSE=colDef(format=colFormat(digits=4)),
+    R2=colDef(
+      name="R²",
+      format=colFormat(digits=4)
+    )
+  )
+)
+
+# Selected Models
+selected_models=all_model_results |>
+  filter(
+    (Outcome=="OPS Gap" &
+       Model=="XGBoost" &
+       Recipe=="Basic") |
+    (Outcome=="Road Quality" &
+       Model=="Penalized Regression" &
+       Recipe=="Feature")
+  )
+
+selected_models
+```
+
+## Variable Importance Analysis
+
+### OPS Gap — XGBoost Basic
+```{R}
+# Select Best Hyperparameters
+gap_best=extract_workflow_set_result(
+  xgb_res, "Gap_basic_xgb"
+) |>
+  select_best(metric="rmse")
+
+# Finalize Workflow
+gap_final=extract_workflow(
+  xgb_res, "Gap_basic_xgb"
+) |>
+  finalize_workflow(gap_best)
+
+# Fit Final Model
+set.seed(6341)
+
+gap_fit=gap_final |>
+  fit(data=rockies_all)
+
+# Extract XGBoost Variable Importance
+gap_importance=xgboost::xgb.importance(
+  model=extract_fit_engine(gap_fit)
+) |>
+  as_tibble() |>
+  arrange(desc(Gain))
+
+gap_importance
+
+# Variable Importance Plot
+ggplot(
+  gap_importance,
+  aes(x=reorder(Feature, Gain), y=Gain)
+) +
+  geom_col(fill="#33006F", width=0.7) +
+  coord_flip() +
+  scale_y_continuous(
+    labels=scales::label_percent(accuracy=1)
+  ) +
+  labs(
+    title="Variable Importance: OPS Gap",
+    subtitle="XGBoost — Basic Recipe (1993–2026)",
+    x=NULL,
+    y="Relative Gain"
+  ) +
+  theme_minimal()
+
+# Save Final Model
+saveRDS(
+  gap_fit,
+  file.path(data_folder, "gap_final_fit.rds")
+)
+
+
+```
+
+### Partial Dependence Analysis — OPS Gap
+
+```{r}
+# Function for Partial Dependence
+get_pdp=function(model, data, variable) {
+
+  values=seq(
+    min(data[[variable]], na.rm=TRUE),
+    max(data[[variable]], na.rm=TRUE),
+    length.out=50
+  )
+
+  map_dfr(values, function(value) {
+
+    new_data=data
+    new_data[[variable]]=value
+
+    tibble(
+      Feature=variable,
+      Value=value,
+      Prediction=mean(
+        predict(model, new_data=new_data)$.pred
+      )
+    )
+  })
+}
+
+# Select Important Predictors
+gap_features=gap_importance |>
+  slice_head(n=6) |>
+  pull(Feature)
+
+# Calculate Partial Dependence
+gap_pdp=map_dfr(gap_features, function(variable) {
+
+  get_pdp(gap_fit, rockies_all, variable)
+})
+
+gap_pdp
+
+# Partial Dependence Plots
+ggplot(
+  gap_pdp,
+  aes(x=Value, y=Prediction)
+) +
+  geom_line(
+    color="#33006F",
+    linewidth=1
+  ) +
+  geom_hline(
+    yintercept=mean(rockies_all$OPS_GAP),
+    linetype="dashed",
+    color="gray50"
+  ) +
+  facet_wrap(
+    ~Feature,
+    scales="free_x",
+    ncol=3
+  ) +
+  labs(
+    title="Partial Dependence: OPS Gap",
+    subtitle="XGBoost — Basic Recipe (1993–2026)",
+    x="Predictor Value",
+    y="Predicted OPS Gap"
+  ) +
+  theme_minimal()
+```
+
+### Road Quality — Penalized Regression Feature
+```{R}
+# Select Best Hyperparameters
+road_best=extract_workflow_set_result(
+  penalized_res, "Road_feature_penalized"
+) |>
+  select_best(metric="rmse")
+
+road_best
+
+# Finalize Workflow
+road_final=extract_workflow(
+  penalized_res, "Road_feature_penalized"
+) |>
+  finalize_workflow(road_best)
+
+# Fit Final Model
+road_fit=road_final |>
+  fit(data=rockies_all)
+
+# Extract Standardized Coefficients
+road_importance=tidy(
+  extract_fit_parsnip(road_fit),
+  penalty=road_best$penalty
+) |>
+  filter(term!="(Intercept)") |>
+  mutate(
+    Importance=abs(estimate),
+    Direction=case_when(
+      estimate>0 ~ "Positive",
+      estimate<0 ~ "Negative",
+      TRUE ~ "Zero"
+    )
+  ) |>
+  arrange(desc(Importance))
+
+road_importance
+
+# Coefficient Plot
+ggplot(
+  road_importance,
+  aes(
+    x=reorder(term, Importance),
+    y=estimate,
+    fill=Direction
+  )
+) +
+  geom_col(width=0.7) +
+  geom_hline(
+    yintercept=0,
+    color="gray50"
+  ) +
+  coord_flip() +
+  scale_fill_manual(
+    values=c(
+      "Positive"="#33006F",
+      "Negative"="#C41E3A",
+      "Zero"="gray70"
+    )
+  ) +
+  labs(
+    title="Variable Importance: Road Quality",
+    subtitle="Penalized Regression — Feature Recipe (1993–2026)",
+    x=NULL,
+    y="Standardized Predictor Coefficient",
+    fill="Direction"
+  ) +
+  theme_minimal()
+
+saveRDS(
+  road_fit,
+  file.path(data_folder, "road_final_fit.rds")
+)
+```
+
+## Comparison Teams Data Collection
+
+```{R}
+# Function for overall batting statistics
+get_overall=function(team, year) {
+  
+  url=paste0(
+    "https://www.baseball-reference.com/teams/",
+    team, "/",
+    year, ".shtml"
+  )
+  
+  data=read_html(url) |>
+    html_element("#players_standard_batting") |>
+    html_table()
+  
+  names(data)=make.unique(names(data))
+  
+  data |> 
+    type_convert() |>
+    mutate(Season=year)
+}
+
+# Function for Home/Away batting splits
+get_split=function(team, year, split) {
+  
+  url=paste0(
+    "https://www.baseball-reference.com/tools/split_stats_team.cgi?",
+    "full=1&params=hmvis%7C",
+    split,
+    "%7C",
+    team,
+    "%7C",
+    year,
+    "%7Cbat%7CAB%7C"
+  )
+  
+  data=read_html(url) |>
+    html_element("table") |>
+    html_table()
+  
+  names(data)=make.unique(names(data))
+  
+    data |>
+    type_convert() |>
+    mutate(Season=year)
+}
+```
+
+## Scrape Comparison Teams
+
+```{R}
+#| eval: false
+# Function for Collecting Annual Team Data
+get_team_data=function(team, years, split) {
+
+  map_dfr(years, function(year) {
+
+    print(paste(team, split, year))
+
+    if (split=="Overall") {
+      data=get_overall(team, year)
+    } else {
+      data=get_split(team, year, split)
+    }
+
+    Sys.sleep(2)
+    data
+  })
+}
+
+# Dodgers
+lad_overall=get_team_data("LAD", 1993:2026, "Overall")
+lad_home=get_team_data("LAD", 1993:2026, "Home")
+lad_away=get_team_data("LAD", 1993:2026, "Away")
+
+# Padres
+sd_overall=get_team_data("SDP", 1993:2026, "Overall")
+sd_home=get_team_data("SDP", 1993:2026, "Home")
+sd_away=get_team_data("SDP", 1993:2026, "Away")
+
+# Giants
+sf_overall=get_team_data("SFG", 1993:2026, "Overall")
+sf_home=get_team_data("SFG", 1993:2026, "Home")
+sf_away=get_team_data("SFG", 1993:2026, "Away")
+
+# Diamondbacks
+az_overall=get_team_data("ARI", 1998:2026, "Overall")
+az_home=get_team_data("ARI", 1998:2026, "Home")
+az_away=get_team_data("ARI", 1998:2026, "Away")
+
+# Rangers
+tex_overall=get_team_data("TEX", 1993:2026, "Overall")
+tex_home=get_team_data("TEX", 1993:2026, "Home")
+tex_away=get_team_data("TEX", 1993:2026, "Away")
+```
+
+## Data Wrangling Functions
+
+```{r}
+# Clean Overall Statistics
+clean_overall=function(data) {
+
+  data |>
+    filter(Player!="Player") |>
+    type_convert() |>
+    rename(Name=Player) |>
+    filter(
+      PA>=120,
+      !Name %in% c(
+        "Team Totals",
+        "Non-Pitcher Totals",
+        "Pitcher Totals"
+      )
+    ) |>
+    mutate(Name=str_remove(Name, "[*#]$")) |>
+    select(
+      Name, Season, Age, PA, AB, H,
+      `2B`, `3B`, HR, BB, SO, HBP, SF,
+      BA, OBP, SLG, OPS, `OPS+`, rOBA, `Rbat+`
+    )
+}
+
+# Clean Home/Away Statistics
+clean_split=function(data, split) {
+
+  data |>
+    mutate(Name=str_remove(Name, "[*#]$")) |>
+    select(Name, Season, PA, BA, OBP, SLG, OPS) |>
+    rename_with(
+      ~ paste0(split, "_", .x),
+      c(PA, BA, OBP, SLG, OPS)
+    )
+}
+
+# Combine Team Statistics
+make_team_dataset=function(overall, home, away, team) {
+
+  clean_overall(overall) |>
+    inner_join(
+      clean_split(home, "Home"),
+      by=c("Name", "Season")
+    ) |>
+    inner_join(
+      clean_split(away, "Away"),
+      by=c("Name", "Season")
+    ) |>
+    mutate(
+      Team=team,
+      BA_GAP=Away_BA-Home_BA,
+      OBP_GAP=Away_OBP-Home_OBP,
+      SLG_GAP=Away_SLG-Home_SLG,
+      OPS_GAP=Away_OPS-Home_OPS
+    ) |>
+    add_mlb_baseline()
+}
+```
+
+### Create and Save Team Datasets
+
+```{R}
+#| eval: false
+# Create Team Datasets
+dodgers_all=make_team_dataset(
+  lad_overall, lad_home, lad_away, "LAD"
+)
+
+padres_all=make_team_dataset(
+  sd_overall, sd_home, sd_away, "SDP"
+)
+
+giants_all=make_team_dataset(
+  sf_overall, sf_home, sf_away, "SFG"
+)
+
+dbacks_all=make_team_dataset(
+  az_overall, az_home, az_away, "ARI"
+)
+
+rangers_all=make_team_dataset(
+  tex_overall, tex_home, tex_away, "TEX"
+)
+
+# Save Team Datasets
+team_data=list(
+  Dodgers=dodgers_all,
+  Padres=padres_all,
+  Giants=giants_all,
+  Dbacks=dbacks_all,
+  Rangers=rangers_all
+)
+
+for (team in names(team_data)) {
+
+  write_csv(
+    team_data[[team]],
+    file.path(
+      data_folder,
+      paste0(team, "_1993-2026_Final.csv")
+    )
+  )
+}
+```
+
+### Load and Compare Team Datasets
+
+```{R}
+# Function for Loading Team Datasets
+read_team_data=function(team) {
+
+  read_csv(
+    file.path(
+      data_folder,
+      paste0(team, "_1993-2026_Final.csv")
+    ),
+    show_col_types=FALSE
+  ) |>
+    select(-any_of(c(
+      "MLB_Home_OPS",
+      "MLB_Away_OPS",
+      "Home_OPS_vs_MLB",
+      "Away_OPS_vs_MLB",
+      "Season_Date"
+    ))) |>
+    add_mlb_baseline()
+}
+
+# Load Comparison Teams
+dodgers_all=read_team_data("Dodgers")
+padres_all=read_team_data("Padres")
+giants_all=read_team_data("Giants")
+dbacks_all=read_team_data("Dbacks")
+rangers_all=read_team_data("Rangers")
+
+rockies_all=rockies_all |>
+  mutate(Team="COL")
+
+# Combine NL West Teams
+nlwest_all=bind_rows(
+  rockies_all,
+  dodgers_all,
+  padres_all,
+  giants_all,
+  dbacks_all
+)
+
+# Compare Team Performance
+nlwest_all |>
+  group_by(Team) |>
+  summarise(
+    N=n(),
+    Min_Season=min(Season),
+    Max_Season=max(Season),
+    Mean_OPS_GAP=mean(OPS_GAP),
+    Mean_Road_vs_MLB=mean(Away_OPS_vs_MLB),
+    Missing=sum(is.na(Away_OPS_vs_MLB)),
+    .groups="drop"
+  )
+```
+
+## Cross_team Modeling
+
+```{R}
+# Comparison Teams
+comparison_teams=list(
+  LAD=dodgers_all,
+  SDP=padres_all,
+  SFG=giants_all,
+  ARI=dbacks_all,
+  TEX=rangers_all
+)
+
+# Extract Selected Workflows
+gap_wf=extract_workflow(
+  xgb_res,"Gap_basic_xgb"
+)
+
+road_wf=extract_workflow(
+  penalized_res,"Road_feature_penalized"
+)
+
+# Cross-Team Modeling Function
+fit_team_models=function(data, team){
+
+  message("Modeling Team: ", team)
+
+  # Temporal Cross-Validation
+  team_slides=sliding_period(
+    data,
+    index=Season_Date,
+    period="year",
+    lookback=Inf,
+    assess_stop=1,
+    complete=FALSE,
+    skip=5
+  )
+
+  # XGBoost: OPS Gap
+  set.seed(6341)
+
+  gap_tune=tune_grid(
+    gap_wf,
+    resamples=team_slides,
+    grid=xgb_grid,
+    metrics=metric_set(rmse, rsq),
+    control=control_grid(
+      save_pred=TRUE,
+      save_workflow=TRUE
+    )
+  )
+
+  # Penalized Regression: Road Quality
+  set.seed(6341)
+
+  road_tune=tune_grid(
+    road_wf,
+    resamples=team_slides,
+    grid=pen_grid,
+    metrics=metric_set(rmse, rsq),
+    control=control_grid(
+      save_pred=TRUE,
+      save_workflow=TRUE
+    )
+  )
+
+  # Select Best Hyperparameters
+  gap_best=select_best(gap_tune, metric="rmse")
+  road_best=select_best(road_tune, metric="rmse")
+
+  # Fit Final Models
+  gap_fit=gap_wf |>
+    finalize_workflow(gap_best) |>
+    fit(data=data)
+
+  road_fit=road_wf |>
+    finalize_workflow(road_best) |>
+    fit(data=data)
+
+  # Return Results
+  list(
+    Team=team,
+    gap_tune=gap_tune,
+    road_tune=road_tune,
+    gap_best=gap_best,
+    road_best=road_best,
+    gap_fit=gap_fit,
+    road_fit=road_fit
+  )
+}
+
+# Run All Teams
+five_team_models=imap(
+  comparison_teams[c("LAD", "SDP", "SFG", "ARI", "TEX")],
+  fit_team_models
+)
+
+# Combine All Team Models
+team_models=c(
+  five_team_models
+)
+
+# Save Results
+saveRDS(
+  team_models,
+  file.path(data_folder, "comparison_team_models.rds")
+)
+
+# Check All Completed Models
+names(team_models)
+
+# Check Best Model Performance 各球隊各自Hyperparameters for Gap and Road的CV RMSE
+imap_dfr(team_models, function(x, team){
+  bind_rows(
+    show_best(x$gap_tune, metric="rmse", n=1) |>
+      mutate(Team=team, Outcome="OPS Gap"),
+    show_best(x$road_tune, metric="rmse", n=1) |>
+      mutate(Team=team, Outcome="Road Quality")
+  )
+}) |>
+  select(Team, Outcome, mean, n, std_err)
+```
+
+### Cross-Team Variable Importance: OPS Gap
+
+```{R}
+# Extract XGBoost Variable Importance
+get_gap_importance=function(model, team){
+
+  xgboost::xgb.importance(
+    model=extract_fit_engine(model)
+  ) |>
+    as_tibble() |>
+    select(Feature, Gain) |>
+    complete(
+      Feature=c("Age", "PA", "1B", "2B",
+                "3B", "HR", "BB", "SO"),
+      fill=list(Gain=0)
+    ) |>
+    mutate(Team=team)
+}
+
+# Rockies Variable Importance
+col_gap_importance=get_gap_importance(
+  gap_fit, "COL"
+)
+
+# Other Teams Variable Importance
+other_gap_importance=imap_dfr(
+  team_models,
+  function(x, team){
+    get_gap_importance(x$gap_fit, team)
+  }
+)
+
+# Combine All Teams
+all_gap_importance=bind_rows(
+  col_gap_importance,
+  other_gap_importance
+)
+
+# Cross-Team Variable Importance Heatmap
+all_gap_importance |>
+  mutate(
+    Team=factor(
+      Team,
+      levels=c("COL", "LAD", "SDP",
+               "SFG", "ARI", "TEX")
+    ),
+    Feature=factor(
+      Feature,
+      levels=rev(c("HR", "3B", "PA", "BB",
+                   "2B", "SO", "1B", "Age"))
+    )
+  ) |>
+  ggplot(aes(x=Team, y=Feature, fill=Gain)) +
+  geom_tile(color="white") +
+  geom_text(
+    aes(label=scales::percent(Gain, accuracy=0.1)),
+    size=3.5
+  ) +
+  scale_fill_gradient(
+    low="white",
+    high="#9678B6",
+    labels=scales::label_percent()
+  ) +
+  labs(
+    title="Cross-Team Variable Importance: OPS Gap",
+    subtitle="XGBoost — Basic Recipe",
+    x=NULL,
+    y=NULL,
+    fill="Relative Gain"
+  ) +
+  theme_minimal()
+
+# OMG It's so weird... I will use the Rockies best hyperparameters to see if I can fint it!
+```
+
+### Fixed-Hyperparameter Temporal CV — OPS Gap
+
+```{R}
+# Extract Colorado Rockies' best hyperparameters
+col_gap_best=extract_workflow_set_result(
+  xgb_res,
+  "Gap_basic_xgb"
+) |>
+  select_best(metric="rmse")
+
+# Finalize workflow using Colorado Rockies' hyperparameters
+fixed_gap_wf=gap_wf |>
+  finalize_workflow(col_gap_best)
+
+# Fixed-Hyperparameter Temporal CV
+fit_fixed_gap_cv=function(data, team){
+
+  message("Fixed-Hyperparameter CV: ", team)
+
+  # Temporal Cross-Validation
+  team_slides=sliding_period(
+    data,
+    index=Season_Date,
+    period="year",
+    lookback=Inf,
+    assess_stop=1,
+    complete=FALSE,
+    skip=5
+  )
+
+  # Evaluate Model Using Rockies' Hyperparameters
+  set.seed(6341)
+
+  fixed_cv=fit_resamples(
+    fixed_gap_wf,
+    resamples=team_slides,
+    metrics=metric_set(rmse, rsq),
+    control=control_resamples(
+      save_pred=TRUE
+    )
+  )
+
+  return(fixed_cv)
+}
+
+# Run Fixed-Hyperparameter CV for All Comparison Teams
+fixed_gap_cv=imap(
+  comparison_teams,
+  fit_fixed_gap_cv
+)
+
+saveRDS(
+  fixed_gap_cv,
+  file.path(data_folder, "fixed_gap_cv.rds")
+)
+
+# Check Fixed-Hyperparameter CV Performance
+fixed_gap_rmse=imap_dfr(
+  fixed_gap_cv,
+  function(x, team){
+    collect_metrics(x) |>
+      filter(.metric=="rmse") |>
+      mutate(Team=team)
+  }
+) |>
+  select(Team, mean, n, std_err)
+
+fixed_gap_rmse
+#Great! The RMSE didnt increase too much!!!
+```
+
+### Fixed-Hyperparameter Sensitivity Analysis
+
+```{R}
+# Fit each team using identical hyperparameters
+fixed_gap_models=map(comparison_teams, function(data){
+
+  set.seed(6341)
+    fixed_gap_wf |>
+    fit(data=data)
+})
+
+# Save fitted models
+saveRDS(
+  fixed_gap_models,
+  file.path(data_folder, "fixed_gap_models.rds")
+)
+
+# Extract variable importance
+fixed_gap_importance=imap_dfr(
+  fixed_gap_models,
+  get_gap_importance
+) |>
+  group_by(Team) |>
+  mutate(
+    Gain=if(sum(Gain)==0) NA_real_ else Gain
+  ) |>
+  ungroup()
+
+fixed_all_gap_importance=bind_rows(
+  col_gap_importance,
+  fixed_gap_importance
+)
+
+# Cross-team variable importance heatmap
+fixed_all_gap_importance |>
+  mutate(
+    Team=factor(
+      Team,
+      levels=c("COL","LAD","SDP","SFG","ARI","TEX")
+    ),
+    Feature=factor(
+      Feature,
+      levels=rev(c("HR","3B","PA","BB","2B","SO","1B","Age"))
+    )
+  ) |>
+  ggplot(aes(x=Team, y=Feature, fill=Gain)) +
+  geom_tile(color="white") +
+  geom_text(
+    aes(label=ifelse(
+      is.na(Gain),
+      "N/A",
+      scales::percent(Gain, accuracy=0.1)
+    )),
+    size=3.5
+  ) +
+  scale_fill_gradient(
+    low="white",
+    high="#9678B6",
+    na.value="gray85",
+    labels=scales::label_percent()
+  ) +
+  labs(
+    title="Cross-Team Variable Importance: OPS Gap",
+    subtitle="XGBoost Basic — Fixed Hyperparameters",
+    x=NULL,
+    y=NULL,
+    fill="Relative Gain"
+  ) +
+  theme_minimal()
+```
+
+### Cross-Team Variable Importance: Road Quality
+
+```{R}
+# Extract Road Quality Variable Importance
+get_road_importance=function(model, best, team){
+
+  tidy(
+    extract_fit_parsnip(model),
+    penalty=best$penalty
+  ) |>
+    filter(term!="(Intercept)") |>
+    transmute(
+      Team=team,
+      Feature=term,
+      Coefficient=estimate,
+      Importance=abs(estimate),
+      Direction=case_when(
+        estimate>0 ~ "Positive",
+        estimate<0 ~ "Negative",
+        TRUE ~ "Zero"
+      )
+    )
+}
+
+# Rockies Variable Importance
+col_road_importance=get_road_importance(
+  road_fit,
+  road_best,
+  "COL"
+)
+
+# Comparison Teams Variable Importance
+other_road_importance=imap_dfr(
+  team_models,
+  function(x, team){
+    get_road_importance(
+      x$road_fit,
+      x$road_best,
+      team
+    )
+  }
+)
+
+# Combine All Teams
+all_road_importance=bind_rows(
+  col_road_importance,
+  other_road_importance
+)
+
+# Check Top 5 Variables for Each Team
+all_road_importance |>
+  group_by(Team) |>
+  slice_max(
+    order_by=Importance,
+    n=5,
+    with_ties=FALSE
+  ) |>
+  arrange(Team, desc(Importance)) |>
+  ungroup() |>
+  print(n=30)
+
+# Top 5 Important Variables by Team
+all_road_importance |>
+  group_by(Team) |>
+  slice_max(
+    order_by=Importance,
+    n=5,
+    with_ties=FALSE
+  ) |>
+  ungroup() |>
+  mutate(
+    Team=factor(Team, levels=c("COL","LAD","SDP","SFG","ARI","TEX")),
+    Feature=tidytext::reorder_within(Feature, Importance, Team)
+  ) |>
+  ggplot(aes(x=Importance, y=Feature, fill=Direction)) +
+  geom_col(width=0.7) +
+  facet_wrap(~Team, scales="free_y", ncol=3) +
+  tidytext::scale_y_reordered() +
+  scale_fill_manual(
+    values=c(
+      "Positive"="#8064A2",
+      "Negative"="#D95F5F",
+      "Zero"="grey80"
+    )
+  ) +
+  labs(
+    title="Top 5 Important Variables by Team: Road Quality",
+    subtitle="Penalized Regression — Individually Tuned Hyperparameters",
+    x="Absolute Standardized Coefficient",
+    y=NULL,
+    fill="Direction"
+  ) +
+  theme_minimal(base_size=13) +
+  theme(
+    legend.position="bottom",
+    strip.text=element_text(face="bold", size=13),
+    panel.grid.major.y=element_blank(),
+    panel.grid.minor=element_blank()
+  )
+```
+
+The Rockies may differ from other teams in the factors associated with home-road performance gaps, but the characteristics associated with strong road performance appear broadly similar across teams.
+
+
+## Advanced Batting Metrics Analysis
+
+```{R}
+advanced=read_csv("Rockies Advanced.csv")
+
+# Advanced Batting Metrics Data Preparation
+advanced_all=advanced |>
+  mutate(
+    HR_rate=HR/PA,
+    BB_rate=BB.,
+    Season_Date=as.Date(paste0(Season,"-10-27"))
+  ) |>
+  select(
+    Name, Season, Team, Season_Date, PA,
+    HR_rate, BB_rate,
+    LD., FB., IFFB.,
+    Pull., Oppo.,
+    Soft., Hard.,
+    O.Swing., Z.Swing.,
+    O.Contact., Z.Contact.,
+    Zone., F.Strike.
+  ) |>
+  arrange(Season_Date)
+
+# HR Rate Recipe
+HR_rec=recipe(
+  HR_rate~LD.+FB.+IFFB.+
+    Pull.+Oppo.+
+    Soft.+Hard.+
+    O.Swing.+Z.Swing.+
+    O.Contact.+Z.Contact.+
+    Zone.+F.Strike.,
+  data=advanced_all
+) |>
+  step_normalize(all_numeric_predictors())
+
+# BB Rate Recipe
+BB_rec=recipe(
+  BB_rate~LD.+FB.+IFFB.+
+    Pull.+Oppo.+
+    Soft.+Hard.+
+    O.Swing.+Z.Swing.+
+    O.Contact.+Z.Contact.+
+    Zone.+F.Strike.,
+  data=advanced_all
+) |>
+  step_normalize(all_numeric_predictors())
+```
+
+### Linear Regression Model
+```{R}
+# Baseline Linear Regression Model
+advanced_lm=linear_reg() |>
+  set_engine("lm") |>
+  set_mode("regression")
+
+# Baseline Workflow Set
+advanced_lm_set=workflow_set(
+  preproc=list(
+    HR=HR_rec,
+    BB=BB_rec
+  ),
+  models=list(
+    lm=advanced_lm
+  ),
+  cross=TRUE
+)
+
+# Resampling
+advanced_slides=sliding_period(
+  advanced_all,
+  index=Season_Date,
+  period="year",
+  lookback=Inf,
+  assess_stop=1,
+  complete=FALSE,
+  skip=5
+)
+
+# Temporal Cross-Validation
+set.seed(6341)
+
+advanced_lm_res=advanced_lm_set |>
+  workflow_map(
+    fn="fit_resamples",
+    resamples=advanced_slides,
+    metrics=metric_set(rmse,rsq),
+    control=control_resamples(
+      save_pred=TRUE,
+      save_workflow=TRUE
+    )
+  )
+
+# Baseline Results
+collect_metrics(advanced_lm_res)
+
+saveRDS(
+  advanced_lm_res,
+  file.path(data_folder,"advanced_lm_res.rds")
+)
+```
+
+### Penalized Regression
+```{R}
+# Penalized Regression Model
+advanced_pen=linear_reg(
+  penalty=tune(),
+  mixture=tune()
+) |>
+  set_engine("glmnet") |>
+  set_mode("regression")
+
+# Workflow Set
+advanced_pen_set=workflow_set(
+  preproc=list(
+    HR=HR_rec,
+    BB=BB_rec
+  ),
+  models=list(
+    penalized=advanced_pen
+  ),
+  cross=TRUE
+)
+
+# Hyperparameter Tuning
+set.seed(6341)
+
+advanced_pen_res=advanced_pen_set |>
+  workflow_map(
+    fn="tune_grid",
+    resamples=advanced_slides,
+    grid=pen_grid,
+    metrics=metric_set(rmse,rsq),
+    control=control_grid(
+      save_pred=TRUE,
+      save_workflow=TRUE
+    )
+  )
+
+# Model Results
+rank_results(
+  advanced_pen_res,
+  rank_metric="rmse",
+  select_best=TRUE
+)
+
+saveRDS(
+  advanced_pen_res,
+  file.path(data_folder,"advanced_pen_res.rds")
+)
+```
+
+### Random Forest
+```{R}
+# Random Forest Model
+advanced_rf=rand_forest(
+  trees=1000,
+  mtry=tune(),
+  min_n=tune()
+) |>
+  set_engine("ranger",importance="permutation") |>
+  set_mode("regression")
+
+# Hyperparameter Grid
+set.seed(6341)
+
+advanced_rf_grid=grid_latin_hypercube(
+  mtry(range=c(1L,13L)),
+  min_n(range=c(2L,20L)),
+  size=20
+)
+
+# Workflow Set
+advanced_rf_set=workflow_set(
+  preproc=list(
+    HR=HR_rec,
+    BB=BB_rec
+  ),
+  models=list(
+    rf=advanced_rf
+  ),
+  cross=TRUE
+)
+
+# Hyperparameter Tuning
+set.seed(6341)
+
+advanced_rf_res=advanced_rf_set |>
+  workflow_map(
+    fn="tune_grid",
+    resamples=advanced_slides,
+    grid=advanced_rf_grid,
+    metrics=metric_set(rmse,rsq),
+    control=control_grid(
+      save_pred=TRUE,
+      save_workflow=TRUE
+    )
+  )
+
+# Model Results
+rank_results(
+  advanced_rf_res,
+  rank_metric="rmse",
+  select_best=TRUE
+)
+
+saveRDS(
+  advanced_rf_res,
+  file.path(data_folder,"advanced_rf_res.rds")
+)
+```
+
+### XGBoost
+```{R}
+# XGBoost Model
+advanced_xgb=boost_tree(
+  trees=1000,
+  tree_depth=tune(),
+  min_n=tune(),
+  learn_rate=tune(),
+  loss_reduction=tune(),
+  sample_size=tune()
+) |>
+  set_engine("xgboost") |>
+  set_mode("regression")
+
+# Workflow Set
+advanced_xgb_set=workflow_set(
+  preproc=list(
+    HR=HR_rec,
+    BB=BB_rec
+  ),
+  models=list(
+    xgb=advanced_xgb
+  ),
+  cross=TRUE
+)
+
+# Hyperparameter Tuning
+set.seed(6341)
+
+advanced_xgb_res=advanced_xgb_set |>
+  workflow_map(
+    fn="tune_grid",
+    resamples=advanced_slides,
+    grid=xgb_grid,
+    metrics=metric_set(rmse,rsq),
+    control=control_grid(
+      save_pred=TRUE,
+      save_workflow=TRUE
+    )
+  )
+
+# Model Results
+rank_results(
+  advanced_xgb_res,
+  rank_metric="rmse",
+  select_best=TRUE
+)
+
+saveRDS(
+  advanced_xgb_res,
+  file.path(data_folder,"advanced_xgb_res.rds")
+)
+```
+
+### Advanced Model Comparison and Select Best Model
+
+```{R}
+# Combine Advanced Model Results
+advanced_results=bind_rows(
+  rank_results(
+    advanced_lm_res,
+    rank_metric="rmse",
+    select_best=TRUE
+  ) |>
+    mutate(Model="Linear Regression"),
+
+  rank_results(
+    advanced_pen_res,
+    rank_metric="rmse",
+    select_best=TRUE
+  ) |>
+    mutate(Model="Penalized Regression"),
+
+  rank_results(
+    advanced_rf_res,
+    rank_metric="rmse",
+    select_best=TRUE
+  ) |>
+    mutate(Model="Random Forest"),
+
+  rank_results(
+    advanced_xgb_res,
+    rank_metric="rmse",
+    select_best=TRUE
+  ) |>
+    mutate(Model="XGBoost")
+) |>
+  mutate(
+    Outcome=if_else(
+      str_detect(wflow_id,"^HR_"),
+      "HR Rate",
+      "BB Rate"
+    )
+  ) |>
+  select(Model,Outcome,.metric,mean) |>
+  pivot_wider(
+    names_from=.metric,
+    values_from=mean
+  ) |>
+  rename(
+    RMSE=rmse,
+    R2=rsq
+  ) |>
+  arrange(Outcome,RMSE)
+
+advanced_results
+
+# Select Best Model for Each Outcome
+advanced_best_models=advanced_results |>
+  group_by(Outcome) |>
+  slice_min(
+    order_by=RMSE,
+    n=1,
+    with_ties=FALSE
+  ) |>
+  ungroup()
+```
+
+### Advanced Important Variables
+```{R}
+# Select Best Hyperparameters
+HR_best=extract_workflow_set_result(
+  advanced_pen_res,"HR_penalized"
+) |>
+  select_best(metric="rmse")
+
+BB_best=extract_workflow_set_result(
+  advanced_pen_res,"BB_penalized"
+) |>
+  select_best(metric="rmse")
+
+# Finalize HR Rate Model
+HR_final=extract_workflow(
+  advanced_pen_res,"HR_penalized"
+) |>
+  finalize_workflow(HR_best)
+
+# Finalize BB Rate Model
+BB_final=extract_workflow(
+  advanced_pen_res,"BB_penalized"
+) |>
+  finalize_workflow(BB_best)
+
+# Fit Final Models
+HR_fit=HR_final |>
+  fit(data=advanced_all)
+
+BB_fit=BB_final |>
+  fit(data=advanced_all)
+
+# Extract Standardized Coefficients
+HR_importance=tidy(
+  extract_fit_parsnip(HR_fit),
+  penalty=HR_best$penalty
+) |>
+  filter(term!="(Intercept)") |>
+  mutate(
+    Importance=abs(estimate),
+    Direction=case_when(
+      estimate>0~"Positive",
+      estimate<0~"Negative",
+      TRUE~"Zero"
+    ),
+    Outcome="HR Rate"
+  ) |>
+  arrange(desc(Importance))
+
+BB_importance=tidy(
+  extract_fit_parsnip(BB_fit),
+  penalty=BB_best$penalty
+) |>
+  filter(term!="(Intercept)") |>
+  mutate(
+    Importance=abs(estimate),
+    Direction=case_when(
+      estimate>0~"Positive",
+      estimate<0~"Negative",
+      TRUE~"Zero"
+    ),
+    Outcome="BB Rate"
+  ) |>
+  arrange(desc(Importance))
+
+# Combine Variable Importance
+advanced_importance=bind_rows(
+  HR_importance,
+  BB_importance
+)
+
+# Variable Importance Plot
+advanced_importance |>
+  mutate(
+    term=tidytext::reorder_within(
+      term,Importance,Outcome
+    )
+  ) |>
+  ggplot(aes(
+    x=Importance,
+    y=term,
+    fill=Direction
+  ))+
+  geom_col(width=0.7)+
+  facet_wrap(
+    ~Outcome,
+    scales="free",
+    ncol=2
+  )+
+  tidytext::scale_y_reordered()+
+  scale_fill_manual(
+    values=c(
+      "Positive"="#8064A2",
+      "Negative"="#D95F5F",
+      "Zero"="grey80"
+    )
+  )+
+  labs(
+    title="Important Advanced Batting Metrics",
+    subtitle="Penalized Regression — Standardized Coefficients",
+    x="Absolute Standardized Coefficient",
+    y=NULL,
+    fill="Direction"
+  )+
+  theme_minimal(base_size=13)+
+  theme(
+    legend.position="bottom",
+    strip.text=element_text(face="bold",size=13),
+    panel.grid.major.y=element_blank(),
+    panel.grid.minor=element_blank()
+  )
+
+saveRDS(
+  HR_fit,
+  file.path(data_folder,"HR_final_fit.rds")
+)
+
+saveRDS(
+  BB_fit,
+  file.path(data_folder,"BB_final_fit.rds")
+)
+
+saveRDS(
+  advanced_importance,
+  file.path(data_folder,"advanced_importance.rds")
+)
+```
+
+## Roster Composition Analysis
+
+### Team-Level Batting Profile
+```{R}
+# Combine All Six Teams
+all_hitters=bind_rows(
+  rockies_all |> mutate(Team="COL"),
+  dodgers_all |> mutate(Team="LAD"),
+  padres_all |> mutate(Team="SDP"),
+  giants_all |> mutate(Team="SFG"),
+  dbacks_all |> mutate(Team="ARI"),
+  rangers_all |> mutate(Team="TEX")
+) |>
+  filter(Season>=1998,Season<=2026,PA>=120) |>
+  mutate(
+    BB_rate=BB/PA,
+    K_rate=SO/PA,
+    HR_rate=HR/PA,
+    ISO=SLG-BA
+  )
+
+# Compare Team Batting Profiles
+team_batting_profile=all_hitters |>
+  group_by(Team) |>
+  summarise(
+    Player_Seasons=n(),
+    Total_PA=sum(PA),
+    BB_rate=sum(BB)/sum(PA),
+    K_rate=sum(SO)/sum(PA),
+    HR_rate=sum(HR)/sum(PA),
+    BB_K=sum(BB)/sum(SO),
+    ISO=weighted.mean(ISO,AB),
+    Road_Quality=weighted.mean(
+      Away_OPS_vs_MLB,PA
+    ),
+    .groups="drop"
+  ) |>
+  arrange(desc(BB_rate))
+
+team_batting_profile
+
+saveRDS(
+  all_hitters,
+  file.path(app_folder,"data","all_hitters.rds")
+)
+```
+
+
+
