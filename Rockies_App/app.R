@@ -1204,13 +1204,13 @@ server=function(input,output,session){
           Offensive_Production=="Low" ~ "Further Review",
           
           Plate_Discipline=="High" &
-            Power=="High" ~ "First Option",
+            Power=="High" ~ "Balanced Target",
           
           Plate_Discipline=="High" &
-            Power=="Low" ~ "Second Option",
+            Power=="Low" ~ "Discipline-Oriented Target",
           
           Plate_Discipline=="Low" &
-            Power=="High" ~ "Third Option",
+            Power=="High" ~ "Power-Oriented Target",
           
           TRUE ~ "Alternative Option"
         )
@@ -1218,16 +1218,16 @@ server=function(input,output,session){
     
   })
   
-  # Display Acquisition Priority
+  # Display Acquisition Profile
   output$screen_priority=renderUI({
     
     player=screen_evaluation()
     
     priority_color=switch(
       player$Priority,
-      "First Option"="#29966D",
-      "Second Option"="#6487BD",
-      "Third Option"="#D99B32",
+      "Balanced Target"="#29966D",
+      "Discipline-Oriented Target"="#6487BD",
+      "Power-Oriented Target"="#D99B32",
       "Alternative Option"="#8B7BB8",
       "Further Review"="#D95F5F",
       "#808080"
@@ -1241,7 +1241,7 @@ server=function(input,output,session){
         
         h5(player$Name),
         
-        p("Acquisition Priority"),
+        p("Acquisition Profile"),
         
         h1(
           player$Priority,
