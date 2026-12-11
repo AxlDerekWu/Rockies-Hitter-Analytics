@@ -188,7 +188,7 @@ Full model retraining and regeneration of TabPFN predictions were not independen
 ## Presentation
 
 - [Presentation Slides](Final%20Slides.pptx)
-- Recorded Presentation: Coming soon
+- [Recorded Presentation (YouTube)](https://youtu.be/_ZqYLGFf8SQ) — 9:37
 
 ## Author
 
